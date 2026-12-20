@@ -1,6 +1,6 @@
 # syncourse-ops
 
-Public **workflow-only** wrapper for the private `Hayredin950/syncourse`
+Public **automation-only** wrapper for the private `Hayredin950/syncourse`
 repository. Standard GitHub-hosted runners in public repositories are free, so
 the heavy DB-ring sync/rotate jobs run here while the application source stays
 private.
@@ -13,8 +13,9 @@ private.
 
 The workflows check out the private source with a read-only deploy key
 (`SOURCE_READ_KEY`) and run the same `ops/db-ring/ring.mjs` used by the private
-repository. No application source, `.env`, database dump, token, or other
-secret is stored in this repository.
+repository. `render/Dockerfile` is a build recipe only: Render clones the
+private source at build time using a BuildKit secret mount, so no application
+source, `.env`, database dump, token, or other secret is stored here.
 
 ## Security rules
 
