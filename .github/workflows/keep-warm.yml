@@ -1,0 +1,37 @@
+name: keep-warm
+
+# Public workflow-only wrapper for Render's Free service warm-up.
+# Standard GitHub-hosted runners in a public repo are free, so this replaces
+# the private-repo schedule removed to stop burning private Actions minutes.
+#
+# The API also pings itself every four minutes and external cron-job.org job
+# 9032837 wakes it every five minutes; this is the GitHub-side layer.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-warm
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    name: Ping DB-free /api root
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wake the API without touching the database
+        run: |
+          set -euo pipefail
+          body=$(curl -sS --max-time 90 -w '\n%{http_code}' \
+            https://syncourse-api-wqif.onrender.com/api)
+          code=${body##*$'\n'}
+          json=${body%$'\n'*}
+          echo "$json"
+          [ "$code" = "200" ] || { echo "::error::wake root returned $code"; exit 1; }
+          echo "$json" | grep -q '"service":"syncourse-api"' \
+            || { echo "::error::unexpected wake response"; exit 1; }
