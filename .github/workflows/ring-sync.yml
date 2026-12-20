@@ -1,0 +1,73 @@
+name: ring-sync
+
+# Public workflow-only wrapper: standard GitHub-hosted runners are free here.
+# The application source stays in the private Hayredin950/syncourse repo and is
+# checked out with a read-only deploy key. No source or secrets are stored here.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+    - cron: '5 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Include ContentChunk (full snapshot)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-ring
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync active -> standby
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Hayredin950/syncourse
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+
+      - name: Check ring secrets are present
+        env:
+          RING_P1_DATABASE_URL: ${{ secrets.RING_P1_DATABASE_URL }}
+          RING_P2_DATABASE_URL: ${{ secrets.RING_P2_DATABASE_URL }}
+          RING_P3_DATABASE_URL: ${{ secrets.RING_P3_DATABASE_URL }}
+          RING_P1_PROJECT_ID: ${{ secrets.RING_P1_PROJECT_ID }}
+          RING_P2_PROJECT_ID: ${{ secrets.RING_P2_PROJECT_ID }}
+          RING_P3_PROJECT_ID: ${{ secrets.RING_P3_PROJECT_ID }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          missing=0
+          for name in RING_P1_DATABASE_URL RING_P2_DATABASE_URL RING_P3_DATABASE_URL \
+            RING_P1_PROJECT_ID RING_P2_PROJECT_ID RING_P3_PROJECT_ID \
+            NEON_API_KEY RENDER_API_KEY RENDER_SERVICE_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing wrapper secret: $name"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Sync active database to standby
+        env:
+          RING_P1_DATABASE_URL: ${{ secrets.RING_P1_DATABASE_URL }}
+          RING_P2_DATABASE_URL: ${{ secrets.RING_P2_DATABASE_URL }}
+          RING_P3_DATABASE_URL: ${{ secrets.RING_P3_DATABASE_URL }}
+          RING_P1_PROJECT_ID: ${{ secrets.RING_P1_PROJECT_ID }}
+          RING_P2_PROJECT_ID: ${{ secrets.RING_P2_PROJECT_ID }}
+          RING_P3_PROJECT_ID: ${{ secrets.RING_P3_PROJECT_ID }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          RING_FULL: ${{ (github.event_name == 'schedule' && github.event.schedule == '5 */6 * * *') || (github.event_name == 'workflow_dispatch' && inputs.full) }}
+        run: node ops/db-ring/ring.mjs sync
