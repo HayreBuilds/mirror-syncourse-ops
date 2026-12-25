@@ -108,6 +108,7 @@ jobs:
         with:
           repository: Hayredin950/syncourse
           ref: main
+          fetch-depth: 2
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           persist-credentials: false
 
@@ -119,6 +120,12 @@ jobs:
           set -euo pipefail
           sha=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
           echo "private main is $sha"
+          changed=$(git -C "$GITHUB_WORKSPACE" diff --name-only HEAD^ HEAD 2>/dev/null || true)
+          non_docs=$(printf '%s\n' "$changed" | grep -Ev '^(AGENTS\.md|README\.md|SECURITY\.md|TASKS\.md|docs/)' || true)
+          if [ -n "$changed" ] && [ -z "$non_docs" ]; then
+            echo "docs-only push; skipping CI and Android"
+            exit 0
+          fi
           for spec in "ci.yml|ci $sha" "android-latest.yml|android-latest $sha"; do
             workflow=${spec%%|*}
             title=${spec#*|}
