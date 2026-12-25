@@ -7,15 +7,23 @@ private.
 
 ## What is here
 
+- `.github/workflows/ci.yml` — API/web/Expo/Flutter typecheck, unit checks and
+  Flutter tests (mirrors the private `CI` workflow).
+- `.github/workflows/android-latest.yml` — signed Android APK + `version.json`
+  published to the public `syncourse-downloads` release mirror.
 - `.github/workflows/ring-sync.yml` — active → standby database sync.
 - `.github/workflows/ring-rotate.yml` — quota guard, planned rotation and
-  failover.
+  failover, plus the 10-minute source-change watcher that dispatches `ci.yml`
+  and `android-latest.yml` once per new private `main` commit.
+- `render/Dockerfile` — Render build recipe only.
 
 The workflows check out the private source with a read-only deploy key
-(`SOURCE_READ_KEY`) and run the same `ops/db-ring/ring.mjs` used by the private
-repository. `render/Dockerfile` is a build recipe only: Render clones the
-private source at build time using a BuildKit secret mount, so no application
-source, `.env`, database dump, token, or other secret is stored here.
+(`SOURCE_READ_KEY`) and run the same code as the private repository. Render
+clones the private source at build time using a BuildKit secret mount, so no
+application source, `.env`, database dump, token, or other secret is stored
+here. CI/Android logs and build outputs are public by design: no source files
+or database rows are uploaded as artifacts, and signing/DB tokens stay in
+encrypted Actions secrets.
 
 ## Security rules
 
