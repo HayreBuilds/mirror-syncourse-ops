@@ -1,8 +1,9 @@
 name: content-guard
 
-# Public workflow-only wrapper. Checks out the private Hayredin950/syncourse
-# source with the read-only SOURCE_READ_KEY deploy key and runs the same worker
-# as the private repository; no source, database dump, or secret is stored here.
+# Public workflow-only wrapper. Makes no source checkout: it calls the live API
+# guard endpoints with the TELEGRAM_SCAN_SECRET Action secret and dispatches
+# the public content-guard-large wrapper when a big archive is waiting. No
+# source, database dump, or secret is stored here.
 # A few minutes of upkeep every thirty minutes: copy the next attachments into
 # the private vault, then open the oldest ones and look for other channels' ad
 # links and `.url` shortcuts. Flagged ZIPs are re-uploaded without those
