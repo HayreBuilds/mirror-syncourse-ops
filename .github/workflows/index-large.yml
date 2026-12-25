@@ -1,0 +1,144 @@
+name: index-large-files
+
+# Public workflow-only wrapper. Checks out the private Hayredin950/syncourse
+# source with the read-only SOURCE_READ_KEY deploy key and runs the same worker
+# as the private repository; no source, database dump, or secret is stored here.
+# Phase 4: the attachments the free Bot API refuses to serve (> 20 MB).
+#
+# Logs into MTProto as the same bot, downloads a small batch one file at a
+# time, extracts only the text (subtitles, PDFs, notes) into ContentChunk, and
+# deletes the temporary file. Resumable: every finished file is marked
+# `indexed`, so the next run continues where this one stopped.
+#
+# Public repo → Actions minutes are free. Bandwidth comes from Telegram, not
+# from us, and the database only ever sees text.
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   DATABASE_URL          same Neon URL the API uses
+#   TELEGRAM_BOT_TOKEN    @syncourse_bot's token
+#   TELEGRAM_API_ID       from https://my.telegram.org → API development tools
+#   TELEGRAM_API_HASH     same page
+#
+# Never add TELEGRAM_API_ID/HASH to Vercel: only this job needs them.
+
+on:
+  # Backstop only. GitHub's scheduler is best-effort (it ran the half-hourly
+  # guard only a few times a day), so the API watchdog is the primary trigger.
+  # This schedule still catches a backlog if the API is down for a long time.
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Files to process in this run (keep the job under 6 h)'
+        required: true
+        default: '5'
+      course:
+        description: 'Optional course slug to restrict the run'
+        required: false
+        default: ''
+      dry_run:
+        description: 'List what would be processed; download nothing'
+        type: boolean
+        default: false
+      probe:
+        description: 'Only log in and print the bot identity; proves the keys'
+        type: boolean
+        default: false
+      force:
+        description: 'Re-process files already marked indexed'
+        type: boolean
+        default: false
+      user_session:
+        description: 'Use the dedicated account session for files above the bot ceiling'
+        type: boolean
+        default: false
+
+concurrency:
+  # Only one MTProto connection may exist at a time, whichever account it uses.
+  group: telegram-mtproto
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Hayredin950/syncourse
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+
+      - name: Resolve active ring database
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: node ops/db-ring/active-url.mjs --github-env
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check the secrets are present
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          missing=0
+          for name in DATABASE_URL TELEGRAM_BOT_TOKEN TELEGRAM_API_ID TELEGRAM_API_HASH; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret: $name"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Install
+        run: |
+          npm ci
+          npx prisma generate --schema apps/api/prisma/schema.prisma
+
+      - name: Free disk
+        run: df -h /
+
+      - name: Index a batch
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          # Optional dedicated account for files above the bot ceiling; the
+          # worker refuses any id other than 8935285901.
+          TELEGRAM_USER_SESSION: ${{ secrets.TELEGRAM_USER_SESSION }}
+          LIMIT: ${{ inputs.limit || '10' }}
+          COURSE: ${{ inputs.course || '' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          PROBE: ${{ inputs.probe || false }}
+          FORCE: ${{ inputs.force || false }}
+          USER_SESSION: ${{ inputs.user_session || false }}
+        run: |
+          args=()
+          if [ "$PROBE" = "true" ]; then
+            args+=(--probe)
+          else
+            args+=(--limit "$LIMIT")
+            if [ -n "$COURSE" ]; then args+=(--course "$COURSE"); fi
+            if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          fi
+          if [ "$USER_SESSION" = "true" ]; then args+=(--user-session); fi
+          if [ "$FORCE" = "true" ]; then args+=(--force); fi
+          npx tsx apps/api/prisma/large-file-worker.ts "${args[@]}"
+
+      - name: Free disk after the run
+        if: always()
+        run: |
+          df -h /
+          # The runner is destroyed after the job, but a leftover gigabyte
+          # should never be the reason the *next* step fails.
+          rm -f /tmp/syncourse-* 2>/dev/null || true

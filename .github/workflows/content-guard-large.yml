@@ -1,0 +1,344 @@
+name: content-guard-large
+
+# Public workflow-only wrapper. Checks out the private Hayredin950/syncourse
+# source with the read-only SOURCE_READ_KEY deploy key and runs the same worker
+# as the private repository; no source, database dump, or secret is stored here.
+# Name each run with its shard so the self-chain can tell its own next batch
+# from the other account's shard (both are the same workflow).
+run-name: content-guard-large [${{ inputs.shard || 'bot' }}]
+
+# The content guard's second half: archives the Bot API will not serve (> 20 MB).
+#
+# `shard=bot` logs into MTProto as @syncourse_bot. `shard=user` logs in as the
+# dedicated account instead, which may download up to ~4 GB and is the only way
+# to fetch files above the bot's 1900 MB ceiling. Both upload through a bot
+# client, so they take the repository-wide `telegram-mtproto` slot and run one
+# at a time: Telegram allows one connection per auth key, and a second one is
+# rejected with AUTH_KEY_DUPLICATED.
+#
+# Public repo → Actions minutes are free. Bandwidth comes from Telegram, not
+# from us. Every finished file is marked in the database, so the next run
+# continues where this one stopped.
+#
+# Required repository secrets:
+#   DATABASE_URL          same Neon URL the API uses
+#   TELEGRAM_BOT_TOKEN    @syncourse_bot's token
+#   TELEGRAM_API_ID       from https://my.telegram.org → API development tools
+#   TELEGRAM_API_HASH     same page
+# Optional:
+#   TELEGRAM_BOT_SESSION    saved StringSession for the bot (skips the
+#                           rate-limited ImportBotAuthorization on every run)
+#   TELEGRAM_VAULT_CHAT_ID  numeric private channel id (preferred vault)
+#   TELEGRAM_ADMIN_IDS      comma-separated operator ids (fallback vault)
+#
+# Never add TELEGRAM_API_ID/HASH to Vercel: only this job needs them.
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Files to process in this run (keep the job under 6 h)'
+        required: true
+        default: '24'
+      concurrency:
+        description: 'Files processed at the same time inside the run (1-8)'
+        required: false
+        default: '3'
+      min_mb:
+        description: 'Lower size bound (default 19 — the Bot API ceiling)'
+        required: false
+        default: '19'
+      max_mb:
+        description: 'Upper size bound (default 1900; raise to 3900 with user_session)'
+        required: false
+        default: '1900'
+      user_session:
+        description: 'Use the dedicated account session for downloads (uploads stay on the bot)'
+        type: boolean
+        default: false
+      shard:
+        description: 'Account shard: "bot" or "user" (only files above 1900 MB need "user")'
+        required: false
+        default: 'bot'
+      rename_split:
+        description: 'Re-upload old split archives so their volumes share a base name'
+        type: boolean
+        default: false
+      review_needed:
+        description: 'Re-open only the packs sitting in the "needs review" queue'
+        type: boolean
+        default: false
+      reclean:
+        description: 'Re-open packs already marked clean/cleaned with the current rules'
+        type: boolean
+        default: false
+      course:
+        description: 'Optional course slug to restrict the run'
+        required: false
+        default: ''
+      clean:
+        description: 'Re-upload flagged archives without their ad entries'
+        type: boolean
+        default: true
+      dry_run:
+        description: 'List what would be processed; download nothing'
+        type: boolean
+        default: false
+      stats:
+        description: 'Print the scan queue and exit'
+        type: boolean
+        default: false
+      probe:
+        description: 'Only log in and print the bot identity; proves the keys'
+        type: boolean
+        default: false
+      chain_depth:
+        description: 'Internal: how many batches have been chained in this sweep'
+        required: false
+        default: '0'
+      retry_depth:
+        description: 'Internal: consecutive no-progress batches chained in this sweep'
+        required: false
+        default: '0'
+
+concurrency:
+  # Telegram allows exactly one connection per auth key, and a second one is
+  # rejected with AUTH_KEY_DUPLICATED (which also breaks the first). Every
+  # workflow that logs in to MTProto shares this slot, whatever account it uses,
+  # so two runners can never hold the same key. Parallelism lives inside one
+  # worker: parallel chunk reads and the adaptive file controller.
+  group: telegram-mtproto
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # The self-chain and the watchdog both dispatch this workflow.
+  actions: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Hayredin950/syncourse
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+
+      - name: Resolve active ring database
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: node ops/db-ring/active-url.mjs --github-env
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check the secrets are present
+        id: secrets
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          missing=0
+          for name in DATABASE_URL TELEGRAM_BOT_TOKEN TELEGRAM_API_ID TELEGRAM_API_HASH; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret: $name"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Install
+        id: install
+        run: |
+          npm ci
+          npx prisma generate --schema apps/api/prisma/schema.prisma
+
+      - name: Free disk
+        run: |
+          df -h /
+          zip -v | head -1
+
+      # The chain below only queues another run when this one actually settled
+      # something. Remember the queue size so a systemic failure (MTProto login
+      # refused, database down) cannot spawn twenty identical failing runs.
+      - name: Count the queue before this batch
+        id: before
+        continue-on-error: true
+        env:
+          MIN_MB: ${{ inputs.min_mb || '19' }}
+          MAX_MB: ${{ inputs.max_mb || '1900' }}
+          USER_SESSION: ${{ inputs.user_session || (inputs.shard == 'user') }}
+        run: |
+          if [ "$USER_SESSION" = "true" ] && [ "$MAX_MB" = "1900" ]; then MAX_MB=3900; fi
+          left=$(npx tsx apps/api/prisma/large-guard-worker.ts \
+            --remaining --min-mb "$MIN_MB" --max-mb "$MAX_MB" | tail -1)
+          echo "before=$left" >> "$GITHUB_OUTPUT"
+
+      - name: Scan a batch
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_SESSION: ${{ secrets.TELEGRAM_BOT_SESSION }}
+          TELEGRAM_VAULT_CHAT_ID: ${{ secrets.TELEGRAM_VAULT_CHAT_ID }}
+          TELEGRAM_ADMIN_IDS: ${{ secrets.TELEGRAM_ADMIN_IDS }}
+          TELEGRAM_GUARD_ALLOWED: ${{ secrets.TELEGRAM_GUARD_ALLOWED }}
+          TELEGRAM_BOT_USERNAME: ${{ secrets.TELEGRAM_BOT_USERNAME }}
+          # Optional: a dedicated user session for files above the bot's ~2 GB
+          # ceiling. The worker refuses any account other than 8935285901.
+          TELEGRAM_USER_SESSION: ${{ secrets.TELEGRAM_USER_SESSION }}
+          # Plain TCP + 8 concurrent chunk reads measured ~2.5x faster than the
+          # library's sequential WSS download on these runners.
+          TELEGRAM_USE_WSS: 'false'
+          TELEGRAM_DOWNLOAD_WORKERS: '6'
+          LIMIT: ${{ inputs.limit || '24' }}
+          CONCURRENCY: ${{ inputs.concurrency || '2' }}
+          MIN_MB: ${{ inputs.min_mb || '19' }}
+          MAX_MB: ${{ inputs.max_mb || '1900' }}
+          COURSE: ${{ inputs.course }}
+          CLEAN: ${{ github.event_name == 'schedule' && 'true' || inputs.clean }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          STATS: ${{ inputs.stats }}
+          PROBE: ${{ inputs.probe }}
+          USER_SESSION: ${{ inputs.user_session || (inputs.shard == 'user') }}
+          RENAME_SPLIT: ${{ inputs.rename_split }}
+          REVIEW_NEEDED: ${{ inputs.review_needed }}
+          RECLEAN: ${{ inputs.reclean }}
+          RETRY_DEPTH: ${{ inputs.retry_depth || '0' }}
+        run: |
+          # The form's 1900 default is the bot ceiling, not a deliberate bound:
+          # when the dedicated session is chosen, lift it to the user ceiling.
+          if [ "$USER_SESSION" = "true" ] && [ "$MAX_MB" = "1900" ]; then MAX_MB=3900; fi
+          # A previous batch that settled nothing is usually a login collision:
+          # Telegram still has the old key on a dead connection. Give that
+          # connection time to expire before claiming files again, so the retry
+          # starts from a clean process instead of piling connections on top.
+          if [ "${RETRY_DEPTH:-0}" -gt 0 ] 2>/dev/null; then
+            delay=$((RETRY_DEPTH * 600))
+            if [ "$delay" -gt 1800 ]; then delay=1800; fi
+            echo "previous attempt made no progress; waiting ${delay}s before retrying"
+            sleep "$delay"
+          fi
+          args=(--limit "$LIMIT" --min-mb "$MIN_MB" --max-mb "$MAX_MB" --concurrency "$CONCURRENCY")
+          if [ "$USER_SESSION" = "true" ]; then args+=(--user-session); fi
+          if [ -n "$COURSE" ]; then args+=(--course "$COURSE"); fi
+          if [ "$CLEAN" = "true" ]; then args+=(--clean); fi
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          if [ "$STATS" = "true" ]; then args+=(--stats); fi
+          if [ "$PROBE" = "true" ]; then args+=(--probe); fi
+          if [ "$RENAME_SPLIT" = "true" ]; then args+=(--rename-split); fi
+          if [ "$REVIEW_NEEDED" = "true" ]; then args+=(--review-needed); fi
+          if [ "$RECLEAN" = "true" ]; then args+=(--reclean); fi
+          npx tsx apps/api/prisma/large-guard-worker.ts "${args[@]}"
+
+      # The large worker is where archives over the Bot API ceiling settle. Tell
+      # the API to post them now instead of waiting for the half-hourly
+      # channel-sync; a pack that still has an unsettled part is skipped.
+      - name: Post settled packs to the channel now
+        if: always()
+        env:
+          API_URL: https://syncourse-api-wqif.onrender.com
+          SCAN_SECRET: ${{ secrets.TELEGRAM_SCAN_SECRET }}
+        run: |
+          # The API no longer sleeps in a quiet window, so post as soon as the
+          # batch settles, whatever the hour.
+          curl -sS --max-time 120 -X POST "$API_URL/api/telegram/channel/sync/cron" \
+            -H 'content-type: application/json' \
+            -H "x-scan-secret: $SCAN_SECRET" \
+            -d '{"limit":10}' || true
+
+      # A batch that settled something usually means there is more of the same
+      # queue. Queue the next run immediately instead of waiting up to ten
+      # minutes for the watchdog. Only chain when the after-count is lower than
+      # the before-count: a login refusal or dead database settles nothing, and
+      # retrying it twenty times would block real work. `chain_depth` is a
+      # second bound; after it the watchdog resumes. The workflow's own token is
+      # enough (no PAT).
+      - name: Chain the next batch while work remains
+        if: >-
+          always() && !cancelled()
+          && !inputs.dry_run && !inputs.stats && !inputs.probe
+          && !inputs.reclean && !inputs.review_needed && !inputs.rename_split
+          && steps.secrets.outcome == 'success' && steps.install.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MIN_MB: ${{ inputs.min_mb || '19' }}
+          MAX_MB: ${{ inputs.max_mb || '1900' }}
+          LIMIT: ${{ inputs.limit || '24' }}
+          CONCURRENCY: ${{ inputs.concurrency || '3' }}
+          USER_SESSION: ${{ inputs.user_session || (inputs.shard == 'user') }}
+          SHARD: ${{ inputs.shard || 'bot' }}
+          DEPTH: ${{ inputs.chain_depth || '0' }}
+          MAX_DEPTH: '20'
+          RETRY: ${{ inputs.retry_depth || '0' }}
+          MAX_RETRY: '3'
+          BEFORE: ${{ steps.before.outputs.before }}
+        run: |
+          set -euo pipefail
+          if [ "$USER_SESSION" = "true" ] && [ "$MAX_MB" = "1900" ]; then MAX_MB=3900; fi
+          left=$(npx tsx apps/api/prisma/large-guard-worker.ts \
+            --remaining --min-mb "$MIN_MB" --max-mb "$MAX_MB" | tail -1)
+          echo "remaining before: ${BEFORE:-unknown}; after: $left"
+          if ! printf '%s' "$left" | jq -e . >/dev/null 2>&1; then
+            echo "could not read the queue count; not chaining"
+            exit 0
+          fi
+          total=$(printf '%s' "$left" | jq -r '(.links // 0) + (.media // 0)')
+          if [ "${total:-0}" -le 0 ]; then
+            echo "queue empty for this size band"
+            exit 0
+          fi
+          # No progress means this run never claimed a file (login/DB failure) or
+          # every remaining row failed again. Scheduled runs are unreliable
+          # enough (GitHub can drop them for hours) that handing a transient
+          # login refusal back to the cron would stall the queue, so chain a
+          # bounded number of retries instead. Any progress resets the count.
+          before=$(printf '%s' "${BEFORE:-}" | jq -r '(.links // 0) + (.media // 0)' 2>/dev/null || true)
+          retry="${RETRY:-0}"
+          if [ -n "$before" ] && [ "$total" -ge "$before" ]; then
+            retry=$((retry + 1))
+            if [ "$retry" -gt "$MAX_RETRY" ]; then
+              echo "no progress after $MAX_RETRY retries ($before before, $total after); leaving the rest to the watchdog"
+              exit 0
+            fi
+            echo "no progress ($before before, $total after); chaining retry $retry/$MAX_RETRY"
+          else
+            retry=0
+          fi
+          if [ "${DEPTH:-0}" -ge "$MAX_DEPTH" ]; then
+            echo "chain depth $DEPTH reached; leaving the rest to the watchdog"
+            exit 0
+          fi
+          # One MTProto slot is shared by both shards, so any active large run
+          # (queued or running) already owns it. Queueing another would either
+          # wait for hours or cancel a pending one; let the active run chain.
+          active=$(gh run list --workflow=content-guard-large.yml --limit 30 \
+            --json status,databaseId,name \
+            --jq "[.[] | select((.status == \"queued\" or .status == \"in_progress\") and (.databaseId != ${{ github.run_id }}))] | length")
+          if [ "$active" -gt 0 ]; then
+            echo "another large run is already active ($active); leaving it alone"
+            exit 0
+          fi
+          input_args=(-f limit="$LIMIT" -f concurrency="$CONCURRENCY"
+            -f min_mb="$MIN_MB" -f max_mb="$MAX_MB" -f clean=true
+            -f shard="$SHARD" -f chain_depth=$((DEPTH + 1))
+            -f retry_depth="$retry")
+          if [ "$USER_SESSION" = "true" ]; then input_args+=(-f user_session=true); fi
+          gh workflow run content-guard-large.yml --ref "$GITHUB_REF_NAME" "${input_args[@]}"
+          echo "queued content-guard-large (depth $((DEPTH + 1)))"
+
+      - name: Free disk after the run
+        if: always()
+        run: |
+          df -h /
+          rm -f /tmp/syncourse-* 2>/dev/null || true

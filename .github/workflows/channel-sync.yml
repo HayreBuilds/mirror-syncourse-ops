@@ -1,0 +1,59 @@
+name: channel-sync
+
+# Public workflow-only wrapper. Runs on free GitHub-hosted runners and
+# talks to the live API with the TELEGRAM_SCAN_SECRET Action secret; it never
+# stores source, downloads files, or exposes secrets.
+# Keep the public channel current without an admin tapping publish:
+#   • a newly settled pack is posted automatically;
+#   • a course whose title/price/files changed edits its existing post;
+#   • the pinned A–Z index is posted the first time and refreshed after that.
+#
+# Idempotent: an unchanged post is fingerprinted and skipped, so running this
+# often does not spam subscribers.
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Courses to check in this run'
+        required: false
+        default: '10'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: channel-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Publish settled packs and refresh the index
+        env:
+          API_URL: https://syncourse-api-wqif.onrender.com
+          SCAN_SECRET: ${{ secrets.TELEGRAM_SCAN_SECRET }}
+          LIMIT: ${{ github.event.inputs.limit || '10' }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$LIMIT" | grep -Eq '^[0-9]+$'; then
+            echo "::error::limit must be a non-negative integer"
+            exit 1
+          fi
+          body=$(curl -sS --max-time 120 -X POST "$API_URL/api/telegram/channel/sync/cron" \
+            -H 'content-type: application/json' \
+            -H "x-scan-secret: $SCAN_SECRET" \
+            -d "{\"limit\":$LIMIT}")
+          echo "$body"
+          echo "$body" | grep -q '"checked"'
+          if echo "$body" | grep -qE '"failed":[1-9]'; then
+            echo "::warning::Some channel posts were rejected. Confirm @syncourse_bot is an administrator in both the channel and the group (Post, Edit, Delete, Pin)."
+            # A manual run should fail loudly; the scheduled run stays green to
+            # avoid a failure email every 30 minutes while access is fixed.
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              exit 1
+            fi
+          fi

@@ -93,9 +93,10 @@ jobs:
 
   dispatch-builds:
     # The API ring watchdog already invokes this workflow every ten minutes.
-    # Piggy-back on that reliable clock to start CI / Android exactly once per
-    # new private main commit, without any private-repo Actions minutes.
-    name: Dispatch CI and Android on new private main
+    # Piggy-back on that reliable clock to start CI / Android (and the Render
+    # deploy when API/build inputs changed) exactly once per new private main
+    # commit, without any private-repo Actions minutes.
+    name: Dispatch CI, Android and Render on new private main
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -112,7 +113,7 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           persist-credentials: false
 
-      - name: Dispatch missing CI and Android runs
+      - name: Dispatch missing CI, Android and Render runs
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -123,10 +124,16 @@ jobs:
           changed=$(git -C "$GITHUB_WORKSPACE" diff --name-only HEAD^ HEAD 2>/dev/null || true)
           non_docs=$(printf '%s\n' "$changed" | grep -Ev '^(AGENTS\.md|README\.md|SECURITY\.md|TASKS\.md|docs/)' || true)
           if [ -n "$changed" ] && [ -z "$non_docs" ]; then
-            echo "docs-only push; skipping CI and Android"
+            echo "docs-only push; skipping CI, Android and Render"
             exit 0
           fi
-          for spec in "ci.yml|ci $sha" "android-latest.yml|android-latest $sha"; do
+          specs=("ci.yml|ci $sha" "android-latest.yml|android-latest $sha")
+          if printf '%s\n' "$changed" | grep -Eq '^(apps/api/|packages/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$)'; then
+            specs+=("render-deploy.yml|render-deploy $sha")
+          else
+            echo "no API/build input changes; skipping Render deploy"
+          fi
+          for spec in "${specs[@]}"; do
             workflow=${spec%%|*}
             title=${spec#*|}
             existing=$(gh run list --workflow "$workflow" --limit 100 \

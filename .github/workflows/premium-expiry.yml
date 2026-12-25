@@ -1,0 +1,71 @@
+name: premium-expiry
+
+# Public workflow-only wrapper. Checks out the private Hayredin950/syncourse
+# source with the read-only SOURCE_READ_KEY deploy key and runs the same worker
+# as the private repository; no source, database dump, or secret is stored here.
+# Downgrade lapsed plans once a day, notify the reader, and delete the Premium
+# files Telegram still allows a bot to remove (48 hours). Access is already
+# re-checked live, so a missed run never exposes a paid file — it only delays
+# the notification and the deletion.
+#
+# No user session is needed and nothing is downloaded, so this job is short and
+# free on the public repo.
+
+on:
+  schedule:
+    - cron: '10 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: premium-expiry
+  cancel-in-progress: false
+
+jobs:
+  expire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Hayredin950/syncourse
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+
+      - name: Resolve active ring database
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: node ops/db-ring/active-url.mjs --github-env
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check the secrets are present
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          missing=0
+          for name in DATABASE_URL TELEGRAM_BOT_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret: $name"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Install
+        run: |
+          npm ci
+          npx prisma generate --schema apps/api/prisma/schema.prisma
+
+      - name: Expire lapsed plans
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          PUBLIC_APP_URL: https://syncourse.pages.dev
+        run: npx tsx apps/api/prisma/expire-premium.ts

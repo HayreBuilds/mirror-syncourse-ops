@@ -1,0 +1,53 @@
+name: Deploy API to Render
+
+# Public workflow-only wrapper. Dispatched by the ring-rotate source-change
+# watcher once per private main SHA when apps/api/** or root build inputs
+# change. It never checks out source or prints secrets; the build itself clones
+# the private repo inside Render using a BuildKit secret.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Private Hayredin950/syncourse commit SHA that triggered this deploy'
+        required: false
+        type: string
+
+run-name: render-deploy ${{ inputs.sha || github.sha }}
+
+permissions: {}
+
+concurrency:
+  group: render-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Trigger Render deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger Render deploy via API
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          TARGET_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          : "${RENDER_API_KEY:?RENDER_API_KEY secret is missing}"
+          : "${RENDER_SERVICE_ID:?RENDER_SERVICE_ID secret is missing}"
+          echo "Requested for private commit ${TARGET_SHA:-unknown}"
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          code="$(curl -sS -m 60 -o "$response" -w '%{http_code}' \
+            -X POST \
+            -H "Authorization: Bearer $RENDER_API_KEY" \
+            -H 'Content-Type: application/json' \
+            -d '{"clearCache":"do_not_clear"}' \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys")"
+          echo "Render deploy trigger HTTP $code"
+          jq '{id,status,commit:(.commit.id // null),trigger}' "$response" 2>/dev/null || true
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo "::error::Render deploy trigger failed with HTTP $code"
+            jq -r '.message // empty' "$response" 2>/dev/null | head -c 500 || true
+            exit 1
+          fi
