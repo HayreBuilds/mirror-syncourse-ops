@@ -14,44 +14,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Update Render env without printing values
+      - name: Query Render deploy status without printing values
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
-          TOKENHARBOR_API_KEYS: ${{ secrets.TEMP_TOKENHARBOR_KEYS }}
         run: |
           set -euo pipefail
           : "${RENDER_API_KEY:?RENDER_API_KEY secret is missing}"
           : "${RENDER_SERVICE_ID:?RENDER_SERVICE_ID secret is missing}"
-          : "${TOKENHARBOR_API_KEYS:?TEMP_TOKENHARBOR_KEYS secret is missing}"
-          count=$(printf '%s' "$TOKENHARBOR_API_KEYS" | tr ',;\n\r\t ' '\n' | sed '/^$/d' | wc -l)
-          echo "TokenHarbor key slots supplied: $count"
-          [ "$count" -gt 0 ] || { echo "::error::No TokenHarbor keys supplied"; exit 1; }
-          response="$(mktemp)"
-          envfile="$(mktemp)"
           deploys="$(mktemp)"
-          trap 'rm -f "$response" "$envfile" "$deploys"' EXIT
-          payload="$(jq -n --arg v "$TOKENHARBOR_API_KEYS" '{value:$v}')"
-          code="$(curl -sS -m 60 -o "$response" -w '%{http_code}' \
-            -X PUT \
+          envfile="$(mktemp)"
+          trap 'rm -f "$deploys" "$envfile"' EXIT
+          code="$(curl -sS -m 60 -o "$deploys" -w '%{http_code}' \
             -H "Authorization: Bearer $RENDER_API_KEY" \
-            -H 'Content-Type: application/json' \
-            -d "$payload" \
-            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/env-vars/TOKENHARBOR_API_KEYS")"
-          echo "Render env update HTTP $code"
-          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
-            echo "::error::Render env update failed with HTTP $code"
-            exit 1
-          fi
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys?limit=3")"
+          echo "Render deploys HTTP $code"
+          [ "$code" -ge 200 ] && [ "$code" -lt 300 ] || exit 1
+          jq -r '.[] | (.deploy // .) | "deploy id=\(.id // "?") status=\(.status // "?") commit=\(.commit.id // "?") trigger=\(.trigger // "?")"' "$deploys"
           code="$(curl -sS -m 60 -o "$envfile" -w '%{http_code}' \
             -H "Authorization: Bearer $RENDER_API_KEY" \
             "https://api.render.com/v1/services/$RENDER_SERVICE_ID/env-vars?limit=100")"
-          [ "$code" -ge 200 ] && [ "$code" -lt 300 ] || { echo "::error::Render env read failed with HTTP $code"; exit 1; }
-          echo "Render env keys: $(jq -r '[.[] | (.envVar // .) | .key] | sort | join(",")' "$envfile")"
+          [ "$code" -ge 200 ] && [ "$code" -lt 300 ] || exit 1
           echo "TOKENHARBOR_API_KEYS slots stored: $(jq -r '[.[] | (.envVar // .) | select(.key=="TOKENHARBOR_API_KEYS") | .value] | first // "" | split(",") | map(select(length>0)) | length' "$envfile")"
-          code="$(curl -sS -m 60 -o "$deploys" -w '%{http_code}' \
-            -H "Authorization: Bearer $RENDER_API_KEY" \
-            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys?limit=1")"
-          if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then
-            jq -r '(if type=="array" then (.[0].deploy // .[0]) else . end) | "latest Render deploy: id=\(.id // "?") status=\(.status // "?") commit=\(.commit.id // "?")"' "$deploys" 2>/dev/null || true
-          fi
