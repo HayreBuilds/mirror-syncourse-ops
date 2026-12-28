@@ -142,17 +142,46 @@ jobs:
           "$SDK/build-tools/$BUILD_TOOLS/apksigner" verify --verbose \
             "$GITHUB_WORKSPACE/dist/syncourse-android.apk" | head -5
           SHA=$(sha256sum "$GITHUB_WORKSPACE/dist/syncourse-android.apk" | awk '{print $1}')
-          cat > "$GITHUB_WORKSPACE/dist/version.json" <<JSON
-          {
-            "version": "$APP_VERSION",
-            "build": $APP_BUILD,
-            "tag": "app-latest",
-            "apk": "syncourse-android.apk",
-            "sha256": "$SHA",
-            "notes": "Bug fixes and improvements. Your library and sign-in stay exactly as they are."
+          # Reader-facing notes and structured changes: each version declares
+          # its notes/changes in apps/mobile/release_notes.json (T-319).
+          python3 - "$APP_VERSION" "$APP_BUILD" "$SHA" "$GITHUB_WORKSPACE/dist/version.json" <<'PY'
+          import json, pathlib, sys
+
+          version, build, sha, output = sys.argv[1:5]
+          notes = "Bug fixes and improvements. Your library and sign-in stay exactly as they are."
+          changes = []
+          source = pathlib.Path("release_notes.json")
+          if source.exists():
+              try:
+                  data = json.loads(source.read_text())
+              except Exception as exc:  # noqa: BLE001 — fail loudly on bad notes
+                  raise SystemExit(f"Invalid release_notes.json: {exc}")
+              entry = data.get(version) if isinstance(data, dict) else None
+              if isinstance(entry, dict):
+                  if isinstance(entry.get("notes"), str) and entry["notes"].strip():
+                      notes = entry["notes"].strip()
+                  raw_changes = entry.get("changes")
+                  if isinstance(raw_changes, list):
+                      for item in raw_changes:
+                          if isinstance(item, dict) and item.get("kind") and item.get("text"):
+                              changes.append({
+                                  "kind": str(item["kind"]).strip().lower(),
+                                  "text": str(item["text"]).strip(),
+                              })
+                          elif isinstance(item, str) and item.strip():
+                              changes.append({"kind": "improved", "text": item.strip()})
+          manifest = {
+              "version": version,
+              "build": int(build) if str(build).isdigit() else 0,
+              "tag": "app-latest",
+              "apk": "syncourse-android.apk",
+              "sha256": sha,
+              "notes": notes,
+              "changes": changes,
           }
-          JSON
-          cat "$GITHUB_WORKSPACE/dist/version.json"
+          pathlib.Path(output).write_text(json.dumps(manifest, indent=2) + "\n")
+          print(pathlib.Path(output).read_text())
+          PY
 
       - name: Publish to the public downloads mirror
         working-directory: .
