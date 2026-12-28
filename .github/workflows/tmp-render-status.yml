@@ -1,0 +1,26 @@
+name: tmp-render-status
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read Render service and recent deploys
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          set -euo pipefail
+          echo "--- service"
+          curl -sS -m 30 -H "Authorization: Bearer $RENDER_API_KEY" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID" | \
+            jq '{id,name,repo:(.repo // .serviceDetails.repo // null),branch:(.branch // .serviceDetails.branch // null),autoDeploy:(.autoDeploy // .serviceDetails.autoDeploy // null),updatedAt}'
+          echo "--- deploys"
+          curl -sS -m 30 -H "Authorization: Bearer $RENDER_API_KEY" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys?limit=4" | \
+            jq '.[] | {deploy:.deploy.id,status:.deploy.status,commit:(.deploy.commit.id // null),createdAt:.deploy.createdAt,finishedAt:(.deploy.finishedAt // null),trigger:.deploy.trigger}'
