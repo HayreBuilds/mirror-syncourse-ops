@@ -1,0 +1,58 @@
+name: tmp-t371-support-edited-at
+
+# Temporary owner-run migration for T-371: additive SupportMessage.editedAt
+# column on every ring slot. Removed after verification.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  migrate:
+    name: Apply additive SupportMessage.editedAt column
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Apply additive SQL to P1/P2/P3
+        env:
+          RING_P1_DATABASE_URL: ${{ secrets.RING_P1_DATABASE_URL }}
+          RING_P2_DATABASE_URL: ${{ secrets.RING_P2_DATABASE_URL }}
+          RING_P3_DATABASE_URL: ${{ secrets.RING_P3_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          for slot in P1 P2 P3; do
+            var="RING_${slot}_DATABASE_URL"
+            url="${!var:-}"
+            if [ -z "$url" ]; then
+              echo "::error::Missing $var"
+              exit 1
+            fi
+            dir="$(mktemp -d)"
+            chmod 700 "$dir"
+            printf '%s\n' "$url" > "$dir/url"
+            chmod 600 "$dir/url"
+            cat > "$dir/migrate.sql" <<'SQL'
+          ALTER TABLE "SupportMessage"
+            ADD COLUMN IF NOT EXISTS "editedAt" TIMESTAMP(3);
+          SQL
+            cat > "$dir/verify.sql" <<'SQL'
+          SELECT column_name || ':' || data_type
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'SupportMessage'
+            AND column_name = 'editedAt';
+          SQL
+            docker run --rm -v "$dir:/w" -w /w postgres:18-alpine \
+              sh -c 'psql "$(cat /w/url)" -X -q -v ON_ERROR_STOP=1 --single-transaction -f /w/migrate.sql'
+            docker run --rm -v "$dir:/w" -w /w postgres:18-alpine \
+              sh -c 'psql "$(cat /w/url)" -X -q -A -t -v ON_ERROR_STOP=1 -f /w/verify.sql' > "$dir/cols"
+            cols="$(paste -sd, "$dir/cols")"
+            rm -rf "$dir"
+            echo "$slot columns: $cols"
+            expected="editedAt:timestamp without time zone"
+            if [ "$cols" != "$expected" ]; then
+              echo "::error::$slot column verification failed"
+              exit 1
+            fi
+          done
