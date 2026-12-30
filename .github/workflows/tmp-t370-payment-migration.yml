@@ -1,0 +1,93 @@
+name: tmp-t370-payment-migration
+
+# Temporary owner-run migration for T-370: additive payment-account columns on
+# every ring slot plus the corrected Render M-Pesa env fallback. Removed after
+# verification.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  migrate:
+    name: Apply additive payment columns and env fallback
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Apply additive SQL to P1/P2/P3 and update Render env
+        env:
+          RING_P1_DATABASE_URL: ${{ secrets.RING_P1_DATABASE_URL }}
+          RING_P2_DATABASE_URL: ${{ secrets.RING_P2_DATABASE_URL }}
+          RING_P3_DATABASE_URL: ${{ secrets.RING_P3_DATABASE_URL }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          set -euo pipefail
+          for slot in P1 P2 P3; do
+            var="RING_${slot}_DATABASE_URL"
+            url="${!var:-}"
+            if [ -z "$url" ]; then
+              echo "::error::Missing $var"
+              exit 1
+            fi
+            dir="$(mktemp -d)"
+            chmod 700 "$dir"
+            printf '%s\n' "$url" > "$dir/url"
+            chmod 600 "$dir/url"
+            cat > "$dir/migrate.sql" <<'SQL'
+          ALTER TABLE "SupportSetting"
+            ADD COLUMN IF NOT EXISTS "paymentMethods" JSONB,
+            ADD COLUMN IF NOT EXISTS "paymentBusinessName" TEXT,
+            ADD COLUMN IF NOT EXISTS "paymentAccountsSyncedAt" TIMESTAMP(3);
+          SQL
+            cat > "$dir/verify.sql" <<'SQL'
+          SELECT column_name || ':' || data_type
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'SupportSetting'
+            AND column_name IN ('paymentMethods', 'paymentBusinessName', 'paymentAccountsSyncedAt')
+          ORDER BY column_name;
+          SQL
+            docker run --rm -v "$dir:/w" -w /w postgres:18-alpine \
+              sh -c 'psql "$(cat /w/url)" -X -q -v ON_ERROR_STOP=1 --single-transaction -f /w/migrate.sql'
+            docker run --rm -v "$dir:/w" -w /w postgres:18-alpine \
+              sh -c 'psql "$(cat /w/url)" -X -q -A -t -v ON_ERROR_STOP=1 -f /w/verify.sql' > "$dir/cols"
+            cols="$(paste -sd, "$dir/cols")"
+            rm -rf "$dir"
+            echo "$slot columns: $cols"
+            expected="paymentAccountsSyncedAt:timestamp without time zone,paymentBusinessName:text,paymentMethods:jsonb"
+            if [ "$cols" != "$expected" ]; then
+              echo "::error::$slot column verification failed"
+              exit 1
+            fi
+          done
+
+          env_file="$(mktemp)"
+          check="$(mktemp)"
+          trap 'rm -f "$env_file" "$check"' EXIT
+          code="$(curl -sS -m 60 -o "$env_file" -w '%{http_code}' \
+            -X PUT \
+            -H "Authorization: Bearer $RENDER_API_KEY" \
+            -H 'Content-Type: application/json' \
+            -d '{"value":"+251777522137"}' \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/env-vars/TIKURPAY_MPESA_PHONE")"
+          echo "Render env update HTTP $code"
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo "::error::Render env update failed"
+            exit 1
+          fi
+
+          code="$(curl -sS -m 60 -o "$check" -w '%{http_code}' \
+            -H "Authorization: Bearer $RENDER_API_KEY" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/env-vars?limit=100")"
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo "::error::Render env verification failed with HTTP $code"
+            exit 1
+          fi
+          ok="$(jq -r '[.[] | (.envVar // .) | select(.key == "TIKURPAY_MPESA_PHONE") | .value] | index("+251777522137") != null' "$check")"
+          echo "Render TIKURPAY_MPESA_PHONE corrected: $ok"
+          if [ "$ok" != "true" ]; then
+            echo "::error::Render TIKURPAY_MPESA_PHONE verification failed"
+            exit 1
+          fi
