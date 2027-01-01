@@ -8,13 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'diff = read-only schema diff; apply-additive = apply prisma/additive-*.sql in order; apply-diff = apply generated additive-only diff SQL'
+        description: 'diff = read-only schema diff; apply-additive = apply prisma/additive-*.sql in order; apply-diff = apply generated additive-only diff SQL; backfill-staff = grant catalog to existing staging staff with empty permissions'
         type: choice
         default: diff
         options:
           - diff
           - apply-additive
           - apply-diff
+          - backfill-staff
 
 run-name: staging-db-${{ inputs.mode }}
 
@@ -99,6 +100,36 @@ jobs:
               --script > "$tmp/recheck.sql"
             echo "remaining_diff_lines=$(wc -l < "$tmp/recheck.sql")"
             cat "$tmp/recheck.sql"
+            exit 0
+          fi
+
+          if [ "$MODE" = "backfill-staff" ]; then
+            cat > "$tmp/backfill.sql" <<'SQL'
+            UPDATE "User"
+               SET "staffPermissions" = ARRAY[
+                 'dashboard.view',
+                 'audit.view',
+                 'courses.manage',
+                 'resources.manage',
+                 'legal.manage',
+                 'reviews.manage',
+                 'users.manage',
+                 'staff.manage',
+                 'support.manage',
+                 'payments.manage',
+                 'features.manage',
+                 'promotions.manage',
+                 'updates.manage',
+                 'telegram.manage',
+                 'ingest.manage',
+                 'assistant.manage'
+               ]::TEXT[]
+             WHERE "isStaff" = true
+               AND lower("email") <> 'hayredin.950@gmail.com'
+               AND ("staffPermissions" IS NULL OR cardinality("staffPermissions") = 0);
+            SQL
+            echo '--- backfilling empty staff permissions on staging ---'
+            npx --yes prisma@5.22.0 db execute --file "$tmp/backfill.sql" --schema prisma/schema.prisma
             exit 0
           fi
 
