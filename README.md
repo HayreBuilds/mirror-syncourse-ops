@@ -18,6 +18,11 @@ private.
   `render-deploy.yml` once per new private `main` commit.
 - `.github/workflows/render-deploy.yml` — triggers a Render deploy through the
   Render API; no source checkout.
+- `.github/workflows/staging-render-deploy.yml` — manual Render control for the
+  isolated staging service: sanitized inspect, optional one-time configure
+  (point at this wrapper and install the read-only deploy key as a BuildKit
+  secret file), and deploy with `SWAGGER_ENABLED=false`. The staging image uses
+  `render/staging.Dockerfile` and the same baked application commit file.
 - `.github/workflows/telegram-scan.yml`, `channel-sync.yml`, `qr-guard.yml` —
   scheduled API calls that wake the Telegram scan, channel publisher and media
   guard using `TELEGRAM_SCAN_SECRET`; no source checkout.

@@ -12,7 +12,9 @@ WORKDIR /src
 RUN --mount=type=secret,id=github_token,dst=/tmp/github_token,required=true \
   git -c credential.helper='!f() { echo username=x-access-token; echo "password=$(cat /tmp/github_token)"; }; f' \
     clone --depth 1 --branch main https://github.com/Hayredin950/syncourse.git source \
+  && git -C /src/source rev-parse HEAD > /tmp/build-commit \
   && mv /src/source/apps/api /app \
+  && cp /tmp/build-commit /app/build-commit \
   && rm -rf /src
 
 WORKDIR /app
@@ -35,6 +37,7 @@ COPY --from=build /app/dist ./dist
 COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/assets ./assets
 COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/build-commit ./build-commit
 
 EXPOSE 10000
 CMD ["node", "dist/main.js"]

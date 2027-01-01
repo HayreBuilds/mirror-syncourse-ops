@@ -8,11 +8,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'inspect = sanitized service/env summary; deploy = force SWAGGER_ENABLED=false, trigger a deploy and wait for live'
+        description: 'inspect = sanitized service/env summary; configure = point staging at the ops wrapper + upload deploy key + deploy; deploy = redeploy with SWAGGER_ENABLED=false'
         type: choice
         default: inspect
         options:
           - inspect
+          - configure
           - deploy
       commit:
         description: 'Optional ops repo commit SHA to deploy (defaults to main HEAD)'
@@ -38,6 +39,7 @@ jobs:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           STAGING_SERVICE_ID: ${{ secrets.STAGING_RENDER_SERVICE_ID }}
           PROD_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
           MODE: ${{ inputs.mode }}
           TARGET_COMMIT: ${{ inputs.commit }}
         run: |
@@ -79,6 +81,51 @@ jobs:
 
           if [ "$MODE" = "inspect" ]; then
             exit 0
+          fi
+
+          if [ "$MODE" = "configure" ]; then
+            : "${SOURCE_READ_KEY:?SOURCE_READ_KEY secret is missing}"
+            echo '--- repoint staging to the public ops wrapper ---'
+            cat > "$tmp/patch.json" <<'JSON'
+          {
+            "repo": "https://github.com/Hayredin950/syncourse-ops",
+            "branch": "main",
+            "rootDir": "render",
+            "serviceDetails": {
+              "envSpecificDetails": {
+                "dockerfilePath": "./staging.Dockerfile",
+                "dockerContext": "."
+              }
+            }
+          }
+          JSON
+            code="$(curl -sS -m 60 -o "$tmp/patch-resp.json" -w '%{http_code}' \
+              -X PATCH "${auth[@]}" -H 'Content-Type: application/json' \
+              --data-binary @"$tmp/patch.json" \
+              "$api/services/$STAGING_SERVICE_ID")"
+            echo "HTTP $code"
+            jq '{id, name, repo, branch, rootDir, docker: (.serviceDetails.envSpecificDetails // null)}' "$tmp/patch-resp.json" 2>/dev/null || true
+            if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+              echo '::error::Render staging service update failed'
+              jq -r '.message // empty' "$tmp/patch-resp.json" 2>/dev/null | head -c 500 || true
+              exit 1
+            fi
+
+            echo '--- store read-only deploy key as BuildKit secret file ---'
+            jq -cn --arg content "$SOURCE_READ_KEY" '{content: $content}' > "$tmp/secret.json"
+            chmod 600 "$tmp/secret.json"
+            code="$(curl -sS -m 60 -o "$tmp/secret-resp.json" -w '%{http_code}' \
+              -X PUT "${auth[@]}" -H 'Content-Type: application/json' \
+              --data-binary @"$tmp/secret.json" \
+              "$api/services/$STAGING_SERVICE_ID/secret-files/source_read_key")"
+            rm -f "$tmp/secret.json" "$tmp/secret-resp.json"
+            echo "HTTP $code"
+            if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+              echo '::error::Render staging secret file upload failed'
+              exit 1
+            fi
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID/secret-files" -o "$tmp/secrets.json"
+            jq '[.[]? | (.secretFile // .) | .name] | sort' "$tmp/secrets.json"
           fi
 
           echo '--- ensure SWAGGER_ENABLED=false ---'
