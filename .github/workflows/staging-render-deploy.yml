@@ -72,6 +72,9 @@ jobs:
             curl -fsS -m 60 "${auth[@]}" "$api/services/$sid/secret-files" -o "$tmp/secrets.json"
             echo "--- $label secret file names ---"
             jq '[.[]? | (.secretFile // .) | .name] | sort' "$tmp/secrets.json"
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$sid/deploys?limit=1" -o "$tmp/deploys.json"
+            echo "--- $label latest deploy ---"
+            jq '[.[]? | (.deploy // .) | {id, status, commit: (.commit.id // null), trigger, createdAt, finishedAt}] | .[0] // null' "$tmp/deploys.json"
           }
 
           inspect_service staging "$STAGING_SERVICE_ID"
@@ -164,7 +167,7 @@ jobs:
           last=''
           deadline=$((SECONDS + 1500))
           while [ "$SECONDS" -lt "$deadline" ]; do
-            curl -fsS -m 60 "${auth[@]}" "$api/deploys/$deploy_id" -o "$tmp/status.json"
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID/deploys/$deploy_id" -o "$tmp/status.json"
             status="$(jq -r '.status // empty' "$tmp/status.json")"
             if [ "$status" != "$last" ]; then
               echo "status=$status"
