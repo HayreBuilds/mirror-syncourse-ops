@@ -1,0 +1,84 @@
+name: Staging database schema
+
+# Manual, staging-only schema inspection/update. The staging Render service
+# keeps its own Neon database; this workflow fetches its DATABASE_URL from the
+# Render API (never printed, masked in logs), checks out the private schema with
+# the read-only deploy key and applies the repository's additive SQL files.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'diff = read-only schema diff; apply-additive = apply prisma/additive-*.sql in order'
+        type: choice
+        default: diff
+        options:
+          - diff
+          - apply-additive
+
+run-name: staging-db-${{ inputs.mode }}
+
+permissions: {}
+
+concurrency:
+  group: staging-db
+  cancel-in-progress: false
+
+jobs:
+  database:
+    name: Inspect or update staging database schema
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout private source (read-only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Hayredin950/syncourse
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+          path: source
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Diff or apply additive SQL against staging
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          STAGING_SERVICE_ID: ${{ secrets.STAGING_RENDER_SERVICE_ID }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          : "${RENDER_API_KEY:?RENDER_API_KEY secret is missing}"
+          : "${STAGING_SERVICE_ID:?STAGING_RENDER_SERVICE_ID secret is missing}"
+          api="https://api.render.com/v1"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsS -m 60 -H "Authorization: Bearer $RENDER_API_KEY" \
+            "$api/services/$STAGING_SERVICE_ID/env-vars" -o "$tmp/env.json"
+          DATABASE_URL="$(jq -r '.[]? | (.envVar // .) | select(.key == "DATABASE_URL") | .value' "$tmp/env.json" | head -n 1)"
+          if [ -z "$DATABASE_URL" ]; then
+            echo '::error::staging DATABASE_URL is missing'
+            exit 1
+          fi
+          echo "::add-mask::$DATABASE_URL"
+          export DATABASE_URL
+          cd source/apps/api
+
+          if [ "$MODE" = "diff" ]; then
+            npx --yes prisma@5.22.0 migrate diff \
+              --from-url "$DATABASE_URL" \
+              --to-schema-datamodel prisma/schema.prisma \
+              --script > "$tmp/diff.sql"
+            echo '--- staging -> schema.prisma diff ---'
+            cat "$tmp/diff.sql"
+            echo "diff_lines=$(wc -l < "$tmp/diff.sql")"
+            exit 0
+          fi
+
+          for file in prisma/additive-*.sql; do
+            echo "--- applying $(basename "$file") ---"
+            npx --yes prisma@5.22.0 db execute --file "$file" --schema prisma/schema.prisma
+          done
+          echo '--- additive migrations complete ---'
