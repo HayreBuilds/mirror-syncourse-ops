@@ -86,7 +86,7 @@ jobs:
               echo '::error::refusing to apply a diff with destructive or mutating statements'
               exit 1
             fi
-            if grep -v '^\s*--' "$tmp/diff.sql" | grep -E '^[A-Z]' | grep -Evq '^(ALTER TABLE .*[[:space:]]ADD COLUMN[[:space:]]|CREATE TABLE |CREATE (UNIQUE )?INDEX )'; then
+            if grep -v '^\s*--' "$tmp/diff.sql" | grep -E '^[A-Z]' | grep -Evq '^(ALTER TABLE .*[[:space:]]ADD COLUMN[[:space:]]|ADD COLUMN[[:space:]]|CREATE TABLE |CREATE (UNIQUE )?INDEX )'; then
               echo '::error::refusing to apply a diff with unexpected top-level statements'
               exit 1
             fi
