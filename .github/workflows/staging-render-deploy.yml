@@ -13,6 +13,7 @@ on:
         default: inspect
         options:
           - inspect
+          - logs
           - configure
           - deploy
       commit:
@@ -83,6 +84,27 @@ jobs:
           fi
 
           if [ "$MODE" = "inspect" ]; then
+            exit 0
+          fi
+
+          if [ "$MODE" = "logs" ]; then
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID" -o "$tmp/svc.json"
+            owner="$(jq -r '.ownerId' "$tmp/svc.json")"
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID/deploys?limit=1" -o "$tmp/deploys.json"
+            created="$(jq -r '.[0] | (.deploy // .) | .createdAt' "$tmp/deploys.json")"
+            created_epoch="$(date -u -d "$created" +%s)"
+            start="$(date -u -d "@$((created_epoch - 120))" +%Y-%m-%dT%H:%M:%SZ)"
+            end="$(date -u -d "@$((created_epoch + 600))" +%Y-%m-%dT%H:%M:%SZ)"
+            echo "--- latest build logs for deploy created $created ---"
+            curl -fsS -m 60 -G "${auth[@]}" \
+              --data-urlencode "ownerId=$owner" \
+              --data-urlencode "resource=$STAGING_SERVICE_ID" \
+              --data-urlencode "type=build" \
+              --data-urlencode "startTime=$start" \
+              --data-urlencode "endTime=$end" \
+              --data-urlencode "limit=200" \
+              "$api/logs" -o "$tmp/logs.json"
+            jq -r '.logs[]? | "\(.timestamp) \(.message)"' "$tmp/logs.json"
             exit 0
           fi
 
