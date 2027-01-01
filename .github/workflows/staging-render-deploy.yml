@@ -14,6 +14,7 @@ on:
         options:
           - inspect
           - logs
+          - applogs
           - keycheck
           - configure
           - deploy
@@ -85,6 +86,25 @@ jobs:
           fi
 
           if [ "$MODE" = "inspect" ]; then
+            exit 0
+          fi
+
+          if [ "$MODE" = "applogs" ]; then
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID" -o "$tmp/svc.json"
+            owner="$(jq -r '.ownerId' "$tmp/svc.json")"
+            now_epoch="$(date -u +%s)"
+            start="$(date -u -d "@$((now_epoch - 900))" +%Y-%m-%dT%H:%M:%SZ)"
+            end="$(date -u -d "@$((now_epoch + 60))" +%Y-%m-%dT%H:%M:%SZ)"
+            echo "--- staging app logs last 15m ---"
+            curl -fsS -m 60 -G "${auth[@]}" \
+              --data-urlencode "ownerId=$owner" \
+              --data-urlencode "resource=$STAGING_SERVICE_ID" \
+              --data-urlencode "type=app" \
+              --data-urlencode "startTime=$start" \
+              --data-urlencode "endTime=$end" \
+              --data-urlencode "limit=200" \
+              "$api/logs" -o "$tmp/logs.json"
+            jq -r '.logs[]? | "\(.timestamp) \(.message)"' "$tmp/logs.json" | tail -80
             exit 0
           fi
 
