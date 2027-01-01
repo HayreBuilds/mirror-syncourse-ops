@@ -8,12 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'diff = read-only schema diff; apply-additive = apply prisma/additive-*.sql in order'
+        description: 'diff = read-only schema diff; apply-additive = apply prisma/additive-*.sql in order; apply-diff = apply generated additive-only diff SQL'
         type: choice
         default: diff
         options:
           - diff
           - apply-additive
+          - apply-diff
 
 run-name: staging-db-${{ inputs.mode }}
 
@@ -66,7 +67,7 @@ jobs:
           export DATABASE_URL
           cd source/apps/api
 
-          if [ "$MODE" = "diff" ]; then
+          if [ "$MODE" = "diff" ] || [ "$MODE" = "apply-diff" ]; then
             npx --yes prisma@5.22.0 migrate diff \
               --from-url "$DATABASE_URL" \
               --to-schema-datamodel prisma/schema.prisma \
@@ -74,6 +75,30 @@ jobs:
             echo '--- staging -> schema.prisma diff ---'
             cat "$tmp/diff.sql"
             echo "diff_lines=$(wc -l < "$tmp/diff.sql")"
+            if [ "$MODE" = "diff" ]; then
+              exit 0
+            fi
+            if [ ! -s "$tmp/diff.sql" ]; then
+              echo '--- staging already matches schema.prisma ---'
+              exit 0
+            fi
+            if grep -v '^\s*--' "$tmp/diff.sql" | grep -Eqi '\b(DROP|TRUNCATE|DELETE|UPDATE|RENAME|ALTER[[:space:]]+COLUMN)\b'; then
+              echo '::error::refusing to apply a diff with destructive or mutating statements'
+              exit 1
+            fi
+            if grep -v '^\s*--' "$tmp/diff.sql" | grep -E '^[A-Z]' | grep -Evq '^(ALTER TABLE .*[[:space:]]ADD COLUMN[[:space:]]|CREATE TABLE |CREATE (UNIQUE )?INDEX )'; then
+              echo '::error::refusing to apply a diff with unexpected top-level statements'
+              exit 1
+            fi
+            echo '--- applying additive-only diff ---'
+            npx --yes prisma@5.22.0 db execute --file "$tmp/diff.sql" --schema prisma/schema.prisma
+            echo '--- re-checking staging schema diff ---'
+            npx --yes prisma@5.22.0 migrate diff \
+              --from-url "$DATABASE_URL" \
+              --to-schema-datamodel prisma/schema.prisma \
+              --script > "$tmp/recheck.sql"
+            echo "remaining_diff_lines=$(wc -l < "$tmp/recheck.sql")"
+            cat "$tmp/recheck.sql"
             exit 0
           fi
 
