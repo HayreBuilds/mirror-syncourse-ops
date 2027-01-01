@@ -167,7 +167,8 @@ jobs:
             fi
 
             echo '--- store read-only deploy key as BuildKit secret file ---'
-            jq -cn --arg content "$SOURCE_READ_KEY" '{content: $content}' > "$tmp/secret.json"
+            jq -cn --arg content "$SOURCE_READ_KEY" \
+              '{content: ($content | if endswith("\n") then . else . + "\n" end)}' > "$tmp/secret.json"
             chmod 600 "$tmp/secret.json"
             code="$(curl -sS -m 60 -o "$tmp/secret-resp.json" -w '%{http_code}' \
               -X PUT "${auth[@]}" -H 'Content-Type: application/json' \

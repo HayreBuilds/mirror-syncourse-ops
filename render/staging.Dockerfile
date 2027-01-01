@@ -13,6 +13,7 @@ COPY github_known_hosts /root/.ssh/known_hosts
 RUN --mount=type=secret,id=source_read_key,dst=/tmp/source_read_key,required=true \
   sh -c 'set -eu; \
     install -m 600 /tmp/source_read_key /tmp/deploy_key; \
+    if [ -n "$(tail -c1 /tmp/deploy_key)" ]; then echo >> /tmp/deploy_key; fi; \
     GIT_SSH_COMMAND="ssh -i /tmp/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o StrictHostKeyChecking=yes" \
       git clone --depth 1 --branch main git@github.com:Hayredin950/syncourse.git source; \
     rm -f /tmp/deploy_key' \
