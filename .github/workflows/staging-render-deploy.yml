@@ -15,7 +15,7 @@ on:
           - inspect
           - deploy
       commit:
-        description: 'Optional full private Hayredin950/syncourse commit SHA to deploy'
+        description: 'Optional ops repo commit SHA to deploy (defaults to main HEAD)'
         required: false
         type: string
 
@@ -37,6 +37,7 @@ jobs:
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           STAGING_SERVICE_ID: ${{ secrets.STAGING_RENDER_SERVICE_ID }}
+          PROD_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
           MODE: ${{ inputs.mode }}
           TARGET_COMMIT: ${{ inputs.commit }}
         run: |
@@ -48,19 +49,33 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
 
-          curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID" -o "$tmp/service.json"
-          echo '--- staging service (sanitized) ---'
-          jq '{
-            id, name, type, region, plan, suspended, autoDeploy, repo, branch,
-            rootDir, healthCheckPath, dockerfilePath, dockerContext,
-            url: (.serviceDetails.url // null),
-            envKeys: ([.serviceDetails.envVars[]?.key] | sort),
-            hasBuildFilter: (.serviceDetails.buildFilter != null)
-          }' "$tmp/service.json"
+          inspect_service() {
+            local label="$1" sid="$2"
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$sid" -o "$tmp/service.json"
+            echo "--- $label service (sanitized) ---"
+            jq '{
+              id, name, type, suspended, autoDeploy, autoDeployTrigger, repo, branch,
+              rootDir, buildFilter, updatedAt,
+              region: (.serviceDetails.region // null),
+              plan: (.serviceDetails.plan // null),
+              runtime: (.serviceDetails.runtime // null),
+              healthCheckPath: (.serviceDetails.healthCheckPath // null),
+              url: (.serviceDetails.url // null),
+              docker: (.serviceDetails.envSpecificDetails // null),
+              maxShutdownDelaySeconds: (.serviceDetails.maxShutdownDelaySeconds // null)
+            }' "$tmp/service.json"
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$sid/env-vars" -o "$tmp/env.json"
+            echo "--- $label env keys (values hidden except SWAGGER_ENABLED) ---"
+            jq -r '.[]? | (.envVar // .) | [.key, (if .key == "SWAGGER_ENABLED" then .value else "<hidden>" end)] | @tsv' "$tmp/env.json" | sort
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$sid/secret-files" -o "$tmp/secrets.json"
+            echo "--- $label secret file names ---"
+            jq '[.[]? | (.secretFile // .) | .name] | sort' "$tmp/secrets.json"
+          }
 
-          curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID/env-vars" -o "$tmp/env.json"
-          echo '--- env keys and SWAGGER_ENABLED only ---'
-          jq '[.[] | (.envVar // .) | {key, value: (if .key == "SWAGGER_ENABLED" then .value else "<hidden>" end)}]' "$tmp/env.json"
+          inspect_service staging "$STAGING_SERVICE_ID"
+          if [ -n "${PROD_SERVICE_ID:-}" ]; then
+            inspect_service prod "$PROD_SERVICE_ID"
+          fi
 
           if [ "$MODE" = "inspect" ]; then
             exit 0
