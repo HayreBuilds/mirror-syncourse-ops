@@ -1,0 +1,125 @@
+name: Staging API deploy
+
+# Manual Render control for the isolated staging API only. The public wrapper
+# is used because private-repo Actions minutes are exhausted; no source is
+# checked out and every secret stays in encrypted Actions secrets. Service
+# environment values other than SWAGGER_ENABLED are never printed.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'inspect = sanitized service/env summary; deploy = force SWAGGER_ENABLED=false, trigger a deploy and wait for live'
+        type: choice
+        default: inspect
+        options:
+          - inspect
+          - deploy
+      commit:
+        description: 'Optional full private Hayredin950/syncourse commit SHA to deploy'
+        required: false
+        type: string
+
+run-name: staging-render-${{ inputs.mode }}
+
+permissions: {}
+
+concurrency:
+  group: staging-render-deploy
+  cancel-in-progress: false
+
+jobs:
+  staging:
+    name: Control staging Render service
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Inspect or deploy staging API
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          STAGING_SERVICE_ID: ${{ secrets.STAGING_RENDER_SERVICE_ID }}
+          MODE: ${{ inputs.mode }}
+          TARGET_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          : "${RENDER_API_KEY:?RENDER_API_KEY secret is missing}"
+          : "${STAGING_SERVICE_ID:?STAGING_RENDER_SERVICE_ID secret is missing}"
+          api="https://api.render.com/v1"
+          auth=(-H "Authorization: Bearer $RENDER_API_KEY")
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID" -o "$tmp/service.json"
+          echo '--- staging service (sanitized) ---'
+          jq '{
+            id, name, type, region, plan, suspended, autoDeploy, repo, branch,
+            rootDir, healthCheckPath, dockerfilePath, dockerContext,
+            url: (.serviceDetails.url // null),
+            envKeys: ([.serviceDetails.envVars[]?.key] | sort),
+            hasBuildFilter: (.serviceDetails.buildFilter != null)
+          }' "$tmp/service.json"
+
+          curl -fsS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID/env-vars" -o "$tmp/env.json"
+          echo '--- env keys and SWAGGER_ENABLED only ---'
+          jq '[.[] | (.envVar // .) | {key, value: (if .key == "SWAGGER_ENABLED" then .value else "<hidden>" end)}]' "$tmp/env.json"
+
+          if [ "$MODE" = "inspect" ]; then
+            exit 0
+          fi
+
+          echo '--- ensure SWAGGER_ENABLED=false ---'
+          code="$(curl -sS -m 60 -o "$tmp/put.json" -w '%{http_code}' \
+            -X PUT "${auth[@]}" -H 'Content-Type: application/json' \
+            -d '{"value":"false"}' \
+            "$api/services/$STAGING_SERVICE_ID/env-vars/SWAGGER_ENABLED")"
+          echo "HTTP $code"
+          jq '{key, value}' "$tmp/put.json"
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo '::error::Render env-var update failed'
+            jq -r '.message // empty' "$tmp/put.json" | head -c 500 || true
+            exit 1
+          fi
+
+          echo '--- trigger deploy ---'
+          payload='{"clearCache":"clear"}'
+          if [ -n "$TARGET_COMMIT" ]; then
+            payload="$(jq -cn --arg c "$TARGET_COMMIT" '{clearCache:"clear", commitId:$c}')"
+          fi
+          code="$(curl -sS -m 60 -o "$tmp/deploy.json" -w '%{http_code}' \
+            -X POST "${auth[@]}" -H 'Content-Type: application/json' \
+            -d "$payload" \
+            "$api/services/$STAGING_SERVICE_ID/deploys")"
+          echo "HTTP $code"
+          jq '{id, status, commit: (.commit.id // null), trigger}' "$tmp/deploy.json" 2>/dev/null || true
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo '::error::Render staging deploy trigger failed'
+            jq -r '.message // empty' "$tmp/deploy.json" | head -c 500 || true
+            exit 1
+          fi
+          deploy_id="$(jq -r '.id // empty' "$tmp/deploy.json")"
+          [ -n "$deploy_id" ] || { echo '::error::Deploy id missing'; exit 1; }
+
+          echo "--- waiting for deploy $deploy_id ---"
+          last=''
+          deadline=$((SECONDS + 1500))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            curl -fsS -m 60 "${auth[@]}" "$api/deploys/$deploy_id" -o "$tmp/status.json"
+            status="$(jq -r '.status // empty' "$tmp/status.json")"
+            if [ "$status" != "$last" ]; then
+              echo "status=$status"
+              last="$status"
+            fi
+            case "$status" in
+              live)
+                jq '{id, status, commit: (.commit.id // null), trigger, finishedAt}' "$tmp/status.json"
+                exit 0
+                ;;
+              build_failed|update_failed|canceled|pre_deploy_failed|deactivated)
+                jq '{id, status, commit: (.commit.id // null), trigger, finishedAt}' "$tmp/status.json"
+                echo '::error::Render staging deploy failed'
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          echo '::error::Timed out waiting for staging deploy'
+          exit 1
