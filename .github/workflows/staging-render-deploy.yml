@@ -92,21 +92,28 @@ jobs:
             : "${SOURCE_READ_KEY:?SOURCE_READ_KEY secret is missing}"
             printf '%s' "$SOURCE_READ_KEY" > "$tmp/envkey"
             chmod 600 "$tmp/envkey"
-            echo "env bytes=$(wc -c < "$tmp/envkey") lines=$(wc -l < "$tmp/envkey") header=$(head -n1 "$tmp/envkey" | cut -c1-40) footer=$(tail -n1 "$tmp/envkey" | cut -c1-40)"
+            echo "env bytes=$(wc -c < "$tmp/envkey") lines=$(wc -l < "$tmp/envkey") lastbyte=$(tail -c1 "$tmp/envkey" | od -An -tu1 | tr -d ' ') cr=$(grep -c $'\r' "$tmp/envkey" || true)"
+            echo "line_lengths=$(awk '{printf "%s ", length($0)}' "$tmp/envkey")"
+            for kind in OPENSSH RSA PRIVATE EC ENCRYPTED DSA; do
+              if grep -q -- "BEGIN $kind" "$tmp/envkey"; then echo "header_type=$kind"; fi
+            done
+            file -b "$tmp/envkey" | cut -c1-80
             set +e
-            ssh-keygen -y -f "$tmp/envkey" >/dev/null 2>"$tmp/envkey.err"
-            env_code=$?
-            echo "env ssh-keygen exit=$env_code err=$(head -c 160 "$tmp/envkey.err" | tr '\n' ' ')"
-            curl -sS -m 60 "${auth[@]}" "$api/services/$STAGING_SERVICE_ID/secret-files/source_read_key" -o "$tmp/render.json"
-            jq -j '.content // empty' "$tmp/render.json" > "$tmp/renderkey"
-            echo "render bytes=$(wc -c < "$tmp/renderkey") lines=$(wc -l < "$tmp/renderkey") header=$(head -n1 "$tmp/renderkey" | cut -c1-40) footer=$(tail -n1 "$tmp/renderkey" | cut -c1-40)"
-            ssh-keygen -y -f "$tmp/renderkey" >/dev/null 2>"$tmp/renderkey.err"
-            render_code=$?
-            echo "render ssh-keygen exit=$render_code err=$(head -c 160 "$tmp/renderkey.err" | tr '\n' ' ')"
-            cmp -s "$tmp/envkey" "$tmp/renderkey"
-            echo "render matches env=$([ $? -eq 0 ] && echo yes || echo no)"
-            rm -f "$tmp/envkey" "$tmp/renderkey" "$tmp/envkey.err" "$tmp/renderkey.err" "$tmp/render.json"
+            for variant in raw crlf_stripped newline both; do
+              cp "$tmp/envkey" "$tmp/k"
+              case "$variant" in
+                crlf_stripped) tr -d '\r' < "$tmp/envkey" > "$tmp/k" ;;
+                newline) printf '\n' >> "$tmp/k" ;;
+                both) tr -d '\r' < "$tmp/envkey" > "$tmp/k"; printf '\n' >> "$tmp/k" ;;
+              esac
+              chmod 600 "$tmp/k"
+              ssh-keygen -y -f "$tmp/k" >/dev/null 2>"$tmp/k.err"
+              rc=$?
+              echo "variant=$variant rc=$rc err=$(head -n1 "$tmp/k.err" | sed "s#/tmp/[^ ]*/k#<file>#g" | cut -c1-120)"
+              rm -f "$tmp/k" "$tmp/k.err"
+            done
             set -e
+            rm -f "$tmp/envkey"
             exit 0
           fi
 
