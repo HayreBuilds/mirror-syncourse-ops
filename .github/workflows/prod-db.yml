@@ -1,0 +1,141 @@
+name: Production database maintenance
+
+# Manual, sanitized maintenance for the production API database.
+# Fetches DATABASE_URL from the production Render service env, masks it, and
+# runs either a read-only catalogue audit or the committed enrichment SQL file.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'audit = read-only catalogue/category/lecturer summary; apply-enrich = run ops/catalog-enrich.sql'
+        type: choice
+        default: audit
+        options:
+          - audit
+          - apply-enrich
+
+run-name: prod-db-${{ inputs.mode }}
+
+permissions: {}
+
+concurrency:
+  group: prod-db
+  cancel-in-progress: false
+
+jobs:
+  database:
+    name: Inspect or update production catalogue data
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout private source (read-only)
+        if: inputs.mode == 'apply-enrich'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Hayredin950/syncourse
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+          path: source
+
+      - name: Fetch production database URL (masked)
+        id: dburl
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          set -euo pipefail
+          : "${RENDER_API_KEY:?RENDER_API_KEY secret is missing}"
+          : "${RENDER_SERVICE_ID:?RENDER_SERVICE_ID secret is missing}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsS -m 60 -H "Authorization: Bearer $RENDER_API_KEY" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/env-vars?limit=100" -o "$tmp/env.json"
+          url="$(jq -r '.[]? | (.envVar // .) | select(.key == "DATABASE_URL") | .value // ""' "$tmp/env.json" | head -n 1)"
+          if [ -z "$url" ]; then
+            echo '::error::production DATABASE_URL is missing'
+            exit 1
+          fi
+          echo "::add-mask::$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Audit or apply enrichment
+        env:
+          DATABASE_URL: ${{ steps.dburl.outputs.url }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client >/dev/null
+          fi
+          if [ "$MODE" = "audit" ]; then
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -At -c "
+              SELECT json_build_object(
+                'counts', json_build_object(
+                  'courses', (SELECT count(*) FROM \"Course\" WHERE \"deletedAt\" IS NULL AND \"hiddenAt\" IS NULL),
+                  'lecturers', (SELECT count(*) FROM \"Lecturer\"),
+                  'organizations', (SELECT count(*) FROM \"Organization\"),
+                  'categories', (SELECT count(*) FROM \"Category\"),
+                  'learningPaths', (SELECT count(*) FROM \"LearningPath\"),
+                  'circles', (SELECT count(*) FROM \"Circle\")
+                ),
+                'courses', COALESCE((
+                  SELECT json_agg(json_build_object(
+                    'slug', c.slug,
+                    'title', c.title,
+                    'sourceUrl', c.\"sourceUrl\",
+                    'descriptionLen', length(c.description),
+                    'organization', o.slug,
+                    'categories', COALESCE((SELECT json_agg(cat.slug ORDER BY cat.slug) FROM \"CourseCategory\" cc JOIN \"Category\" cat ON cat.id = cc.\"categoryId\" WHERE cc.\"courseId\" = c.id), '[]'::json),
+                    'tags', COALESCE((SELECT json_agg(t.tag ORDER BY t.tag) FROM \"CourseTag\" t WHERE t.\"courseId\" = c.id), '[]'::json),
+                    'lecturers', COALESCE((SELECT json_agg(json_build_object('name', l.name, 'slug', l.slug, 'photo', (l.\"photoUrl\" IS NOT NULL), 'bio', (l.bio IS NOT NULL AND length(l.bio) > 0)) ORDER BY cl.\"orderIndex\") FROM \"CourseLecturer\" cl JOIN \"Lecturer\" l ON l.id = cl.\"lecturerId\" WHERE cl.\"courseId\" = c.id), '[]'::json),
+                    'price', c.price,
+                    'originalPrice', c.\"originalPrice\",
+                    'baseRatingAvg', c.\"baseRatingAvg\",
+                    'baseRatingCount', c.\"baseRatingCount\",
+                    'ratingAvg', c.\"ratingAvg\",
+                    'ratingCount', c.\"ratingCount\",
+                    'bannerUrl', c.\"bannerUrl\",
+                    'prerequisites', c.prerequisites,
+                    'level', lv.name,
+                    'isPremium', c.\"isPremium\",
+                    'pricingOverride', (SELECT json_build_object('tier', p.tier, 'priceEtb', p.\"priceEtb\") FROM \"CoursePricing\" p WHERE p.\"courseId\" = c.id)
+                  ) ORDER BY c.slug)
+                  FROM \"Course\" c
+                  LEFT JOIN \"Organization\" o ON o.id = c.\"organizationId\"
+                  LEFT JOIN \"Level\" lv ON lv.id = c.\"levelId\"
+                  WHERE c.\"deletedAt\" IS NULL AND c.\"hiddenAt\" IS NULL
+                ), '[]'::json),
+                'categories', COALESCE((SELECT json_agg(json_build_object('slug', slug, 'name', name, 'icon', icon, 'parentId', \"parentId\", 'visible', visible, 'courses', (SELECT count(*) FROM \"CourseCategory\" cc WHERE cc.\"categoryId\" = cat.id)) ORDER BY \"sortOrder\") FROM \"Category\" cat), '[]'::json),
+                'learningPaths', COALESCE((SELECT json_agg(json_build_object('id', id, 'title', title, 'courses', (SELECT count(*) FROM \"LearningPathCourse\" lpc WHERE lpc.\"pathId\" = lp.id))) FROM \"LearningPath\" lp), '[]'::json)
+              )::text;
+            "
+            exit 0
+          fi
+
+          if [ "$MODE" = "apply-enrich" ]; then
+            if [ ! -f source/ops/catalog-enrich.sql ]; then
+              echo '::error::ops/catalog-enrich.sql is missing'
+              exit 1
+            fi
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f source/ops/catalog-enrich.sql
+            echo '--- enrichment applied; post-apply audit ---'
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -At -c "
+              SELECT json_build_object(
+                'courses', (SELECT count(*) FROM \"Course\" WHERE \"deletedAt\" IS NULL AND \"hiddenAt\" IS NULL),
+                'missingOrg', (SELECT count(*) FROM \"Course\" WHERE \"deletedAt\" IS NULL AND \"hiddenAt\" IS NULL AND \"organizationId\" IS NULL),
+                'missingCategory', (SELECT count(*) FROM \"Course\" c WHERE c.\"deletedAt\" IS NULL AND c.\"hiddenAt\" IS NULL AND NOT EXISTS (SELECT 1 FROM \"CourseCategory\" cc WHERE cc.\"courseId\" = c.id)),
+                'missingTags', (SELECT count(*) FROM \"Course\" c WHERE c.\"deletedAt\" IS NULL AND c.\"hiddenAt\" IS NULL AND NOT EXISTS (SELECT 1 FROM \"CourseTag\" t WHERE t.\"courseId\" = c.id)),
+                'missingLecturer', (SELECT count(*) FROM \"Course\" c WHERE c.\"deletedAt\" IS NULL AND c.\"hiddenAt\" IS NULL AND NOT EXISTS (SELECT 1 FROM \"CourseLecturer\" cl WHERE cl.\"courseId\" = c.id)),
+                'shortDescription', (SELECT count(*) FROM \"Course\" WHERE \"deletedAt\" IS NULL AND \"hiddenAt\" IS NULL AND (length(description) < 70 OR description LIKE '% on Syncourse.%')),
+                'lecturersMissingPhoto', (SELECT count(*) FROM \"Lecturer\" WHERE \"photoUrl\" IS NULL OR \"photoUrl\" = ''),
+                'lecturersMissingBio', (SELECT count(*) FROM \"Lecturer\" WHERE bio IS NULL OR bio = ''),
+                'zeroRating', (SELECT count(*) FROM \"Course\" WHERE \"deletedAt\" IS NULL AND \"hiddenAt\" IS NULL AND (\"ratingCount\" = 0 OR \"ratingAvg\" = 0))
+              )::text;
+            "
+            exit 0
+          fi
+
+          echo '::error::unsupported mode'
+          exit 1
