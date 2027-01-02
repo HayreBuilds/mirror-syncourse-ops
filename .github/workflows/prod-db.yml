@@ -111,7 +111,10 @@ jobs:
                 'categories', COALESCE((SELECT json_agg(json_build_object('slug', slug, 'name', name, 'icon', icon, 'parentId', \"parentId\", 'visible', visible, 'courses', (SELECT count(*) FROM \"CourseCategory\" cc WHERE cc.\"categoryId\" = cat.id)) ORDER BY \"sortOrder\") FROM \"Category\" cat), '[]'::json),
                 'learningPaths', COALESCE((SELECT json_agg(json_build_object('id', id, 'title', title, 'courses', (SELECT count(*) FROM \"LearningPathCourse\" lpc WHERE lpc.\"pathId\" = lp.id))) FROM \"LearningPath\" lp), '[]'::json)
               )::text;
-            "
+            " > "$RUNNER_TEMP/audit.json"
+            echo "AUDIT_BYTES=$(wc -c < "$RUNNER_TEMP/audit.json")"
+            python3 -m json.tool "$RUNNER_TEMP/audit.json"
+            echo 'AUDIT_END'
             exit 0
           fi
 
