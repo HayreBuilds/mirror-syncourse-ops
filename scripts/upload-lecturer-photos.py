@@ -19,7 +19,7 @@ import uuid
 SOURCES = {
     "angela-wick": "https://www.ba-squared.com/wp-content/uploads/2015/04/Angela_Wick_010-2.jpg",
     "anne-marie-concepci-n": "https://senecadesign.com/files/6713/4868/2825/anne-marie-concepcion.jpg",
-    "ayodele-aransiola": "https://res.cloudinary.com/leomiscoding/image/upload/v1767124000/headshots/IMG_0851.jpg",
+    "ayodele-aransiola": "https://res.cloudinary.com/leomiscoding/image/upload/w_600,h_600,c_fill,q_auto/v1767124000/headshots/IMG_0851.jpg",
     "brad-traversy": "https://avatars.githubusercontent.com/u/5550850?v=4",
     "eduardo-corpe-o": "https://avatars.githubusercontent.com/u/1183242?v=4",
     "eric-nordquist": "https://media.licdn.com/dms/image/v2/C4D03AQE-rTjdOr1Rug/profile-displayphoto-shrink_200_200/profile-displayphoto-shrink_200_200/0/1516534794856?e=2147483647&v=beta&t=fxHvw_lA9hEaeqeZsu_LIKl_0tc-1S9whTkKXmxHTZo",
