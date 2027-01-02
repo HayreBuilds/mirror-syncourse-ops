@@ -1,0 +1,120 @@
+name: Production Telegram config
+
+# Manual, sanitized control for the production API's Telegram watcher settings.
+# Never prints tokens or other secret values; only the non-secret Telegram
+# routing keys selected below are shown.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'inspect = show relevant non-secret Telegram keys; set-env = update one allowlisted key'
+        type: choice
+        default: inspect
+        options:
+          - inspect
+          - set-env
+      key:
+        description: 'Key for set-env'
+        type: choice
+        default: TELEGRAM_SOURCE_CHATS
+        options:
+          - TELEGRAM_SOURCE_CHATS
+          - TELEGRAM_WATCHER_ENABLED
+          - TELEGRAM_AUTOPUBLISH
+          - TELEGRAM_TOPIC_CATEGORIES
+          - TELEGRAM_VAULT_CHAT_ID
+          - TELEGRAM_CHANNEL_ID
+      value:
+        description: 'New value for set-env'
+        required: false
+        type: string
+
+run-name: prod-telegram-${{ inputs.mode }}
+
+permissions: {}
+
+concurrency:
+  group: prod-telegram-config
+  cancel-in-progress: false
+
+jobs:
+  config:
+    name: Inspect or update production Telegram config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Render env inspection or update
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          MODE: ${{ inputs.mode }}
+          TARGET_KEY: ${{ inputs.key }}
+          TARGET_VALUE: ${{ inputs.value }}
+        run: |
+          set -euo pipefail
+          : "${RENDER_API_KEY:?RENDER_API_KEY secret is missing}"
+          : "${RENDER_SERVICE_ID:?RENDER_SERVICE_ID secret is missing}"
+          api="https://api.render.com/v1"
+          auth=(-H "Authorization: Bearer $RENDER_API_KEY")
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          show_relevant() {
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$RENDER_SERVICE_ID/env-vars" -o "$tmp/env.json"
+            echo "--- production Telegram routing env (non-secret keys only) ---"
+            for key in \
+              TELEGRAM_SOURCE_CHATS \
+              TELEGRAM_WATCHER_ENABLED \
+              TELEGRAM_AUTOPUBLISH \
+              TELEGRAM_TOPIC_CATEGORIES \
+              TELEGRAM_VAULT_CHAT_ID \
+              TELEGRAM_CHANNEL_ID \
+              TELEGRAM_BOT_USERNAME \
+              TELEGRAM_PUBLIC_CHANNEL \
+              TELEGRAM_PUBLIC_GROUP \
+              TELEGRAM_WEBHOOK_URL \
+              TELEGRAM_MODE; do
+              value="$(jq -r --arg k "$key" '.[]? | (.envVar // .) | select(.key == $k) | .value // ""' "$tmp/env.json" | head -n 1)"
+              if [ -n "$value" ]; then
+                printf '%s=%s\n' "$key" "$value"
+              else
+                printf '%s=<unset>\n' "$key"
+              fi
+            done
+            has_token="$(jq -r '.[]? | (.envVar // .) | select(.key == "TELEGRAM_BOT_TOKEN") | (.value // "") | length' "$tmp/env.json" | head -n 1)"
+            echo "TELEGRAM_BOT_TOKEN=$([ "${has_token:-0}" -gt 0 ] && echo '<set>' || echo '<unset>')"
+          }
+
+          if [ "$MODE" = "inspect" ]; then
+            show_relevant
+            exit 0
+          fi
+
+          if [ "$MODE" = "set-env" ]; then
+            case "$TARGET_KEY" in
+              TELEGRAM_SOURCE_CHATS|TELEGRAM_WATCHER_ENABLED|TELEGRAM_AUTOPUBLISH|TELEGRAM_TOPIC_CATEGORIES|TELEGRAM_VAULT_CHAT_ID|TELEGRAM_CHANNEL_ID) ;;
+              *) echo '::error::key is not allowlisted'; exit 1 ;;
+            esac
+            echo "--- updating $TARGET_KEY on production ---"
+            payload="$(jq -cn --arg value "$TARGET_VALUE" '{value: $value}')"
+            code="$(curl -sS -m 60 -o "$tmp/put.json" -w '%{http_code}' \
+              -X PUT "${auth[@]}" -H 'Content-Type: application/json' \
+              --data-binary "$payload" \
+              "$api/services/$RENDER_SERVICE_ID/env-vars/$TARGET_KEY")"
+            echo "HTTP $code"
+            if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+              echo '::error::Render env-var update failed'
+              jq -r '.message // empty' "$tmp/put.json" 2>/dev/null | head -c 500 || true
+              exit 1
+            fi
+            jq '{key, value}' "$tmp/put.json"
+            echo "--- latest deploy ---"
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$RENDER_SERVICE_ID/deploys?limit=1" -o "$tmp/deploys.json"
+            jq '[.[]? | (.deploy // .) | {id, status, commit: (.commit.id // null), trigger, createdAt, finishedAt}] | .[0] // null' "$tmp/deploys.json"
+            echo "--- relevant env after update ---"
+            show_relevant
+            exit 0
+          fi
+
+          echo '::error::unsupported mode'
+          exit 1
