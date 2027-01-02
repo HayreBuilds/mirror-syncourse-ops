@@ -60,7 +60,9 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
 
           show_relevant() {
-            curl -fsS -m 60 "${auth[@]}" "$api/services/$RENDER_SERVICE_ID/env-vars" -o "$tmp/env.json"
+            curl -fsS -m 60 "${auth[@]}" "$api/services/$RENDER_SERVICE_ID/env-vars?limit=100" -o "$tmp/env.json"
+            echo "env_var_count=$(jq 'length' "$tmp/env.json" 2>/dev/null || echo 0)"
+            echo "env_keys=$(jq -r '[.[]? | (.envVar // .) | .key] | sort | join(",")' "$tmp/env.json" 2>/dev/null | cut -c1-2000)"
             echo "--- production Telegram routing env (non-secret keys only) ---"
             for key in \
               TELEGRAM_SOURCE_CHATS \
